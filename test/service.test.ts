@@ -53,11 +53,19 @@ function chatModel(contextWindow = 8192): AnyModel {
 }
 
 function jevModel(): AnyClassifierModel {
+	return classifierModel("typesafe", "jev-1.13", "jev");
+}
+
+function classifierModel(
+	provider: string,
+	id: string,
+	name = id,
+): AnyClassifierModel {
 	return {
 		type: "classifier",
-		id: "jev-1.13",
-		provider: "typesafe",
-		name: "jev",
+		id,
+		provider,
+		name,
 		api: "typesafe-system-one",
 		baseUrl: "https://unused.invalid",
 		input: ["text"],
@@ -132,16 +140,37 @@ interface RegistryOptions {
 	llmMessages?: AssistantMessage[];
 	llmHangs?: boolean;
 	llmEvents?: Record<string, unknown>[][];
-	auth?: Record<string, string | Promise<never>>;
+	/** Provider auth values: bare key strings, full auth objects, or hanging promises. */
+	auth?: Record<
+		string,
+		| string
+		| { apiKey?: string; headers?: Record<string, string | null> }
+		| Promise<never>
+	>;
 }
 
 /** Minimal scripted registry covering the v2 surface. */
 function fakeRegistry(opts: RegistryOptions): ServiceRegistry & {
-	nativeCalls: { options?: unknown }[];
-	llmCalls: { options?: { signal?: AbortSignal } }[];
+	nativeCalls: {
+		options?: unknown;
+		provider?: string;
+		id?: string;
+		model?: unknown;
+		state?: unknown;
+		questions?: unknown;
+	}[];
+	llmCalls: { options?: { signal?: AbortSignal }; context?: unknown }[];
 } {
-	const nativeCalls: { options?: unknown }[] = [];
-	const llmCalls: { options?: { signal?: AbortSignal } }[] = [];
+	const nativeCalls: {
+		options?: unknown;
+		provider?: string;
+		id?: string;
+		model?: unknown;
+		state?: unknown;
+		questions?: unknown;
+	}[] = [];
+	const llmCalls: { options?: { signal?: AbortSignal }; context?: unknown }[] =
+		[];
 	const llmQueue = [...(opts.llmMessages ?? [])];
 	const llmEvents = [...(opts.llmEvents ?? [])];
 	return {
@@ -151,6 +180,7 @@ function fakeRegistry(opts: RegistryOptions): ServiceRegistry & {
 		getAuth: async (id: string) => {
 			const entry = opts.auth?.[id];
 			if (entry instanceof Promise) return entry as never; // hangs
+			if (typeof entry === "object") return { auth: entry };
 			return entry ? { auth: { apiKey: entry } } : { auth: {} };
 		},
 		getModel: (provider: string, id: string) =>
@@ -159,11 +189,18 @@ function fakeRegistry(opts: RegistryOptions): ServiceRegistry & {
 				: undefined,
 		getAvailableOfType: async () => [...(opts.native ?? [])],
 		classify: (
-			_m: AnyClassifierModel,
-			_c: unknown,
+			model: AnyClassifierModel,
+			context: { state?: unknown; questions?: unknown },
 			options?: { signal?: AbortSignal },
 		) => {
-			nativeCalls.push({ options });
+			nativeCalls.push({
+				options,
+				provider: model.provider,
+				id: model.id,
+				model,
+				state: context?.state,
+				questions: context?.questions,
+			});
 			if (opts.nativeHangs) {
 				return new Promise<ClassifierResult>((resolve) => {
 					options?.signal?.addEventListener(
@@ -197,10 +234,10 @@ function fakeRegistry(opts: RegistryOptions): ServiceRegistry & {
 		},
 		streamSimple: (
 			_m: AnyModel,
-			_c: unknown,
+			context: unknown,
 			options?: { signal?: AbortSignal },
 		) => {
-			llmCalls.push({ options });
+			llmCalls.push({ options, context });
 			if (opts.llmHangs) return createAssistantMessageEventStream();
 			const events = llmEvents.shift() ?? [];
 			const final = llmQueue.shift() ?? llmMessage([toolCall({ value: true })]);
@@ -462,6 +499,263 @@ for (const mode of ["classifier", "llm", "auto", "auto-llm"] as const) {
 		});
 	}
 }
+
+test("credential-bearing auth headers join redaction before native dispatch", async () => {
+	const bearerToken = "HEADER-BEARER-synthetic";
+	// Opaque api-key material can carry internal whitespace.
+	const keyToken = "HEADER-KEY synthetic-part";
+	const publicKeyId = "public-key-id-marker";
+	const registry = fakeRegistry({
+		native: [classifierModel("native", "clef-1")],
+		llm: chatModel(),
+		auth: {
+			native: {
+				headers: {
+					// Configured literal headers can carry leading whitespace.
+					"cf-aig-authorization": `  Bearer ${bearerToken}`,
+					"x-api-key": keyToken,
+					"content-type": "application/json",
+					// Public key metadata is not a credential.
+					"x-api-key-id": publicKeyId,
+				},
+			},
+		},
+	});
+	const result = await SERVICE(registry, config()).judge({
+		state: {
+			note: `tokens ${bearerToken} and ${keyToken} here`,
+			contentType: "application/json stays",
+			keyId: `${publicKeyId} stays`,
+		},
+		questions: { ok: BOOL },
+	});
+	// Header-only auth is a resolved auth object: dispatch proceeds.
+	assert.equal(result.stopReason, "stop");
+	assert.equal(result.backend, "classifier");
+	assert.equal(registry.nativeCalls.length, 1);
+	const dispatched = JSON.stringify(registry.nativeCalls[0]?.state);
+	assert.ok(!dispatched.includes(bearerToken));
+	assert.ok(!dispatched.includes(keyToken));
+	assert.ok(!dispatched.includes("synthetic-part"));
+	assert.match(dispatched, /\[REDACTED\]/);
+	// Non-credential routing/content headers and public key metadata never
+	// join the secret set.
+	assert.match(dispatched, /application\/json stays/);
+	assert.match(dispatched, /public-key-id-marker stays/);
+});
+
+test("judge preserves the dispatch envelope when header credentials match its fields", async () => {
+	for (const field of ["state", "questions"]) {
+		const registry = fakeRegistry({
+			native: [classifierModel("native", "clef-1")],
+			auth: { native: { headers: { "x-api-key": field } } },
+		});
+		const result = await SERVICE(registry, config()).judge({
+			state: { note: `fact contains ${field}` },
+			questions: { ok: BOOL },
+		});
+		assert.equal(result.stopReason, "stop", field);
+		assert.equal(registry.nativeCalls.length, 1);
+		assert.deepEqual(registry.nativeCalls[0]?.state, {
+			note: "fact contains [REDACTED]",
+		});
+		assert.deepEqual(registry.nativeCalls[0]?.questions, { ok: BOOL });
+	}
+});
+
+test("judge redacts known credentials from local redaction diagnostics", async () => {
+	const secret = "ambiguous";
+	for (const problem of ["collision", "invalid-schema"]) {
+		const registry = fakeRegistry({
+			native: [classifierModel("native", "clef-1")],
+			llm: chatModel(),
+			auth: {
+				native: {
+					...(problem === "invalid-schema" ? { apiKey: "bool" } : {}),
+					headers: { "x-api-key": secret },
+				},
+			},
+		});
+		const result = await SERVICE(registry, config()).judge({
+			state: problem === "collision" ? { [secret]: 1, "[REDACTED]": 2 } : {},
+			questions: { ok: BOOL },
+		});
+		assert.equal(result.stopReason, "error", problem);
+		assert.deepEqual(result.answers, {});
+		assert.equal(registry.nativeCalls.length, 0);
+		assert.equal(registry.llmCalls.length, 0);
+		assert.match(result.errorMessage ?? "", /\[REDACTED\]/);
+		assert.ok(!result.errorMessage?.includes(secret));
+	}
+});
+
+test("judge never returns a credential formed by scrubbing a local diagnostic", async () => {
+	const credential = "am[REDACTED]ous";
+	for (const problem of ["collision", "invalid-schema"] as const) {
+		const registry = fakeRegistry({
+			native: [classifierModel("native", "clef-1")],
+			llm: chatModel(),
+			auth: {
+				native: {
+					apiKey: credential,
+					headers: {
+						"x-api-key": "bigu",
+						...(problem === "invalid-schema" ? { "api-key": "bool" } : {}),
+					},
+				},
+			},
+		});
+		const result = await SERVICE(registry, config()).judge({
+			state: problem === "collision" ? { bigu: 1, "[REDACTED]": 2 } : {},
+			questions: { ok: BOOL },
+		});
+		assert.equal(result.stopReason, "error", problem);
+		assert.deepEqual(result.answers, {});
+		assert.equal(registry.nativeCalls.length, 0);
+		assert.equal(registry.llmCalls.length, 0);
+		assert.equal(typeof result.errorMessage, "string");
+		assert.ok(!result.errorMessage?.includes(credential));
+	}
+});
+
+test("judge rejects state keys or values whose redaction would form a credential", async () => {
+	const cases: JudgeRequest["state"][] = [
+		{ note: "before-middle-after" },
+		{ "before-middle-after": 1 },
+	];
+	for (const state of cases) {
+		const registry = fakeRegistry({
+			native: [classifierModel("native", "clef-1")],
+			llm: chatModel(),
+			auth: {
+				native: {
+					apiKey: "before[REDACTED]after",
+					headers: { "x-api-key": "-middle-" },
+				},
+			},
+		});
+		const result = await SERVICE(registry, config()).judge({
+			state,
+			questions: { ok: BOOL },
+		});
+		assert.equal(result.stopReason, "error");
+		assert.deepEqual(result.answers, {});
+		assert.equal(registry.nativeCalls.length, 0);
+		assert.equal(registry.llmCalls.length, 0);
+	}
+});
+
+test("overlapping credentials stay fully redacted across the native-to-LLM fallback", async () => {
+	// The failing native provider contributes a header credential that is a
+	// strict prefix of the LLM api key resolved one attempt later. Sequential
+	// replacement would mask the longer key; the LLM dispatch must never
+	// expose its tail.
+	const nativeHeaderKey = "shared-head";
+	const llmKey = "shared-head-llmtail";
+	const registry = fakeRegistry({
+		native: [classifierModel("native", "clef-1")],
+		nativeError: new Error("native backend down"),
+		llm: chatModel(),
+		auth: {
+			native: { headers: { "x-api-key": nativeHeaderKey } },
+			fake: llmKey,
+		},
+	});
+	const result = await SERVICE(registry, config()).judge({
+		state: { note: `carries ${llmKey} inside` },
+		questions: { ok: BOOL },
+	});
+	assert.equal(result.stopReason, "stop");
+	assert.equal(result.backend, "llm");
+	assert.equal(registry.nativeCalls.length, 1);
+	assert.equal(registry.llmCalls.length, 1);
+	const dispatched = JSON.stringify(registry.llmCalls[0]?.context);
+	assert.ok(!dispatched.includes(llmKey));
+	assert.ok(!dispatched.includes("llmtail"));
+	assert.match(dispatched, /\[REDACTED\]/);
+	assert.doesNotMatch(JSON.stringify(result), /llmtail/);
+});
+
+test("judge rejects nested state key collisions before dispatch", async () => {
+	const secret = "fixture-native-key";
+	const registry = fakeRegistry({
+		native: [jevModel()],
+		llm: chatModel(),
+		auth: { typesafe: secret },
+	});
+	const result = await SERVICE(registry, config()).judge({
+		state: {
+			records: [{ [secret]: "first fact", "[REDACTED]": "second fact" }],
+		},
+		questions: { ok: BOOL },
+	});
+	assert.equal(result.stopReason, "error");
+	assert.equal(result.backend, "classifier");
+	assert.equal(
+		result.errorMessage,
+		"request keys are ambiguous after credential redaction",
+	);
+	assert.deepEqual(result.answers, {});
+	assert.equal(registry.nativeCalls.length, 0);
+	assert.equal(registry.llmCalls.length, 0);
+});
+
+test("judge rejects a state key collision introduced by LLM fallback credentials", async () => {
+	const nativeKey = "shared-head";
+	const llmKey = "shared-head-llmtail";
+	const registry = fakeRegistry({
+		native: [classifierModel("native", "clef-1")],
+		nativeError: new Error("native backend down"),
+		llm: chatModel(),
+		auth: {
+			native: { headers: { "x-api-key": nativeKey } },
+			fake: llmKey,
+		},
+	});
+	const result = await SERVICE(registry, config()).judge({
+		state: { [nativeKey]: "first fact", [llmKey]: "second fact" },
+		questions: { ok: BOOL },
+	});
+	assert.equal(result.stopReason, "error");
+	assert.equal(result.backend, "llm");
+	assert.equal(result.capacity?.backend, "llm");
+	assert.equal(
+		result.errorMessage,
+		"request keys are ambiguous after credential redaction",
+	);
+	assert.deepEqual(result.answers, {});
+	assert.equal(registry.nativeCalls.length, 1);
+	assert.deepEqual(registry.nativeCalls[0]?.state, {
+		"[REDACTED]": "first fact",
+		"[REDACTED]-llmtail": "second fact",
+	});
+	assert.equal(registry.llmCalls.length, 0);
+});
+
+test("judge preserves noncolliding state facts and scopes redacted keys per object", async () => {
+	const secret = "fixture-native-key";
+	const registry = fakeRegistry({
+		native: [jevModel()],
+		auth: { typesafe: secret },
+	});
+	const result = await SERVICE(registry, config()).judge({
+		state: {
+			records: [
+				{ [secret]: "first fact", other: "second fact" },
+				{ [secret]: "third fact" },
+			],
+		},
+		questions: { ok: BOOL },
+	});
+	assert.equal(result.stopReason, "stop");
+	assert.equal(registry.nativeCalls.length, 1);
+	assert.deepEqual(registry.nativeCalls[0]?.state, {
+		records: [
+			{ "[REDACTED]": "first fact", other: "second fact" },
+			{ "[REDACTED]": "third fact" },
+		],
+	});
+});
 
 test("redaction never merges colliding schema identifiers or dispatches malformed schema", async () => {
 	for (const kind of ["questions", "labels", "type"] as const) {
@@ -761,6 +1055,80 @@ test("auto native success runs no LLM inference", async () => {
 	assert.equal(registry.llmCalls.length, 0);
 });
 
+test("discovered non-Jev uses Pi classify even with a matching chat catalog entry", async () => {
+	// Pi's chat catalog carries the same provider/modelid as a chat entry;
+	// the discovered classifier entry must dispatch through classify().
+	const sharedChat = {
+		...chatModel(),
+		provider: "native",
+		id: "shared-model",
+	} as AnyModel;
+	const sharedClassifier = classifierModel("native", "shared-model");
+	const registry = fakeRegistry({
+		native: [sharedClassifier],
+		llm: sharedChat,
+	});
+	// The same id is also genuinely usable as the LLM backend, so resolving
+	// the native candidate through the chat catalog is a real confusion this
+	// test must catch.
+	const result = await SERVICE(
+		registry,
+		config({
+			model: "native/shared-model",
+			provider: "native",
+			modelId: "shared-model",
+		}),
+	).judge(request());
+	assert.equal(result.stopReason, "stop");
+	assert.equal(result.backend, "classifier");
+	assert.equal(result.model, "native/shared-model");
+	assert.equal(registry.nativeCalls.length, 1);
+	// The dispatched object is the classifier catalog entry itself, never
+	// the same-id chat entry.
+	assert.equal(registry.nativeCalls[0]?.model, sharedClassifier);
+	assert.equal(registry.nativeCalls[0]?.provider, "native");
+	assert.equal(registry.nativeCalls[0]?.id, "shared-model");
+	assert.equal(registry.llmCalls.length, 0);
+});
+
+test("discovered non-Jev identity is consistent across availability, execution and capacity", async () => {
+	const registry = fakeRegistry({
+		native: [classifierModel("openrouter", "jaredpalmer/kev-4b")],
+		llm: chatModel(),
+	});
+	const service = SERVICE(registry, config());
+	const availability = await service.availability();
+	assert.equal(availability.classifier, "openrouter/jaredpalmer/kev-4b");
+	const result = await service.judge(request());
+	assert.equal(result.backend, "classifier");
+	assert.equal(result.model, "openrouter/jaredpalmer/kev-4b");
+	assert.equal(result.capacity?.model, "openrouter/jaredpalmer/kev-4b");
+	assert.equal(result.capacity?.backend, "classifier");
+	const disclosure = await service.describeSelection?.();
+	assert.ok(disclosure && !("error" in disclosure));
+	if (disclosure && !("error" in disclosure)) {
+		assert.equal(disclosure.model, "openrouter/jaredpalmer/kev-4b");
+		assert.equal(disclosure.backend, "classifier");
+	}
+});
+
+test("a failing default classifier never retries a second classifier before the LLM alternate", async () => {
+	const registry = fakeRegistry({
+		native: [
+			classifierModel("openrouter", "jaredpalmer/kev-4b"),
+			classifierModel("cloudflare-workers-ai", "@cf/cloudflare/clef"),
+		],
+		nativeError: new Error("transport down"),
+		llm: chatModel(),
+	});
+	const result = await SERVICE(registry, config()).judge(request());
+	assert.equal(result.stopReason, "stop");
+	assert.equal(result.backend, "llm");
+	// Exactly one native attempt: the ordinally-first clef, never kev.
+	assert.equal(registry.nativeCalls.length, 1);
+	assert.equal(registry.nativeCalls[0]?.id, "@cf/cloudflare/clef");
+});
+
 test("auto with no native candidate uses the configured LLM", async () => {
 	const registry = fakeRegistry({ llm: chatModel() });
 	const result = await SERVICE(registry, config()).judge(request());
@@ -811,6 +1179,10 @@ test("native failure permits exactly one complete LLM attempt", async () => {
 
 test("forced classifier never tries the LLM", async () => {
 	const registry = fakeRegistry({
+		native: [
+			classifierModel("openrouter", "jaredpalmer/kev-4b"),
+			classifierModel("cloudflare-workers-ai", "@cf/cloudflare/clef"),
+		],
 		nativeError: new Error("boom"),
 		llm: chatModel(),
 	});
@@ -818,6 +1190,10 @@ test("forced classifier never tries the LLM", async () => {
 		request(),
 	);
 	assert.equal(result.stopReason, "error");
+	// A real native runtime failure of the ordinally-first candidate — never
+	// a retry of the second classifier, never the LLM alternate.
+	assert.equal(registry.nativeCalls.length, 1);
+	assert.equal(registry.nativeCalls[0]?.id, "@cf/cloudflare/clef");
 	assert.equal(registry.llmCalls.length, 0);
 });
 
@@ -1179,6 +1555,254 @@ test("judge hides non-HTTP adapter bodies on results, rejection and abort", asyn
 			assert.equal(result.contextOverflow, undefined);
 		}
 	}
+});
+
+test("judge verifies provider failure diagnostics before returning them", async () => {
+	for (const mode of ["classifier", "auto"] as const) {
+		const credential =
+			mode === "classifier" ? "or [REDACTED] failure" : "REDACTED";
+		const header = "transport";
+		const body = "PRIVATE-ADAPTER-BODY";
+		const registry = fakeRegistry({
+			native: [jevModel()],
+			nativeResult: { ...jevAnswer(), stopReason: "error", errorMessage: body },
+			llm: chatModel(),
+			llmMessages: [
+				{ ...llmMessage([]), stopReason: "error", errorMessage: body },
+			],
+			auth: {
+				typesafe: { apiKey: credential, headers: { "x-api-key": header } },
+			},
+		});
+		const result = await SERVICE(registry, config({ mode })).judge(request());
+		const model =
+			mode === "classifier" ? "typesafe/jev-1.13" : "fake/fake-model";
+		assert.equal(result.stopReason, "error");
+		assert.equal(result.model, model);
+		assert.equal(result.capacity?.model, model);
+		assert.deepEqual(result.answers, {});
+		assert.equal(registry.nativeCalls.length, 1);
+		assert.equal(registry.llmCalls.length, mode === "classifier" ? 0 : 1);
+		assert.equal(typeof result.errorMessage, "string");
+		for (const secret of [credential, header, body])
+			assert.ok(!result.errorMessage?.includes(secret), mode);
+		if (mode === "auto") {
+			assert.match(
+				result.errorMessage ?? "",
+				/\(classifier: failed; llm: failed\)$/,
+			);
+		}
+	}
+});
+
+test("judge retains the unavailable LLM reason after a native runtime failure", async () => {
+	const credential =
+		"no LLM [REDACTED] is configured (llm-as-jev.json: [REDACTED])";
+	const body = "PRIVATE-ADAPTER-BODY";
+	const registry = fakeRegistry({
+		native: [jevModel()],
+		nativeResult: { ...jevAnswer(), stopReason: "error", errorMessage: body },
+		auth: {
+			typesafe: {
+				apiKey: credential,
+				headers: { Authorization: "Bearer REDACTED", "x-api-key": "model" },
+			},
+		},
+	});
+	const result = await SERVICE(
+		registry,
+		config({ model: undefined, provider: undefined, modelId: undefined }),
+	).judge(request());
+
+	assert.equal(result.stopReason, "error");
+	assert.equal(result.backend, "classifier");
+	assert.equal(result.model, "typesafe/jev-1.13");
+	assert.equal(result.capacity?.model, result.model);
+	assert.deepEqual(result.answers, {});
+	assert.equal(registry.nativeCalls.length, 1);
+	assert.equal(registry.llmCalls.length, 0);
+	const message = result.errorMessage ?? "";
+	assert.match(message, /\(classifier: failed; llm: unavailable\)$/);
+	for (const secret of [credential, "REDACTED", "model", body])
+		assert.ok(!message.includes(secret));
+});
+
+test("judge redacts the unavailable classifier reference before limiting the automatic summary", async () => {
+	const credential = "synthetic-secret-".repeat(13);
+	const body = "PRIVATE-ADAPTER-BODY";
+	const registry = fakeRegistry({
+		llm: chatModel(),
+		llmMessages: [
+			{ ...llmMessage([]), stopReason: "error", errorMessage: body },
+		],
+		auth: { fake: credential },
+	});
+	const result = await SERVICE(
+		registry,
+		config({ mode: "auto-llm", classifierModel: `missing/${credential}` }),
+	).judge(request());
+
+	assert.equal(result.stopReason, "error");
+	assert.equal(result.backend, "llm");
+	assert.equal(result.model, "fake/fake-model");
+	assert.equal(result.capacity?.model, result.model);
+	assert.deepEqual(result.answers, {});
+	assert.equal(registry.llmCalls.length, 1);
+	assert.equal(registry.nativeCalls.length, 0);
+	const message = result.errorMessage ?? "";
+	for (const secret of [credential, credential.slice(0, 150), body])
+		assert.ok(!message.includes(secret));
+	assert.match(message, /\(llm: failed; classifier: unavailable\)$/);
+});
+
+test("judge masks credentials spanning an automatic summary model label and separator", async () => {
+	const suffix = "synthetic-header-key-1234567";
+	const credential = `${suffix}:`;
+	const id = `${"x".repeat(220)}${suffix}`;
+	const body = "PRIVATE-ADAPTER-BODY";
+	const registry = fakeRegistry({
+		llm: { ...chatModel(), id },
+		llmMessages: [
+			{ ...llmMessage([]), stopReason: "error", errorMessage: body },
+		],
+		auth: { fake: credential },
+	});
+	const result = await SERVICE(
+		registry,
+		config({ mode: "auto-llm", model: `fake/${id}`, modelId: id }),
+	).judge(request());
+
+	assert.equal(result.stopReason, "error");
+	assert.equal(result.model, `fake/${id}`);
+	assert.equal(result.capacity?.model, result.model);
+	assert.deepEqual(result.answers, {});
+	assert.equal(registry.llmCalls.length, 1);
+	assert.equal(registry.nativeCalls.length, 0);
+	const message = result.errorMessage ?? "";
+	assert.match(
+		message,
+		/llm fake\/.+\[REDACTED\] provider or transport failure/,
+	);
+	assert.match(
+		message,
+		/; classifier: No native classifier model is available/i,
+	);
+	for (const hidden of [credential, "synthetic-header-", body])
+		assert.ok(!message.includes(hidden));
+});
+
+for (const [covered, credential] of [
+	[
+		"both reasons",
+		"provider or transport failure; classifier: No native classifier model is available from any configured provider",
+	],
+	[
+		"an unavailable reason except its last word",
+		"classifier: No native classifier model is available from any configured",
+	],
+] as const) {
+	test(`judge keeps both automatic outcome categories when a credential masks ${covered}`, async () => {
+		const registry = fakeRegistry({
+			llm: chatModel(),
+			llmMessages: [
+				{
+					...llmMessage([]),
+					stopReason: "error",
+					errorMessage: "PRIVATE-BODY",
+				},
+			],
+			auth: { fake: credential },
+		});
+		const result = await SERVICE(registry, config({ mode: "auto-llm" })).judge(
+			request(),
+		);
+
+		assert.equal(result.stopReason, "error");
+		assert.deepEqual(result.answers, {});
+		assert.equal(registry.llmCalls.length, 1);
+		assert.equal(registry.nativeCalls.length, 0);
+		const message = result.errorMessage ?? "";
+		assert.match(message, /\(llm: failed; classifier: unavailable\)$/);
+		assert.ok(!Object.hasOwn(result, "automaticDiagnostic"));
+		assert.ok(!message.includes(credential));
+		assert.ok(!message.includes("PRIVATE-BODY"));
+	});
+}
+
+test("judge uses compact outcomes when masking leaves only punctuation in a detailed reason", async () => {
+	const credential = "no LLM model is configured (llm-as-jev.json: model";
+	const body = "PRIVATE-ADAPTER-BODY";
+	const registry = fakeRegistry({
+		native: [jevModel()],
+		nativeResult: { ...jevAnswer(), stopReason: "error", errorMessage: body },
+		auth: { typesafe: credential },
+	});
+	const result = await SERVICE(
+		registry,
+		config({ model: undefined, provider: undefined, modelId: undefined }),
+	).judge(request());
+
+	assert.equal(result.stopReason, "error");
+	assert.deepEqual(result.answers, {});
+	assert.equal(registry.nativeCalls.length, 1);
+	assert.equal(registry.llmCalls.length, 0);
+	const message = result.errorMessage ?? "";
+	assert.match(message, /\(classifier: failed; llm: unavailable\)$/);
+	for (const hidden of [credential, body]) assert.ok(!message.includes(hidden));
+});
+
+test("judge keeps ordered outcomes when a backend label is a credential", async () => {
+	const credential = "classifier";
+	const body = "PRIVATE-ADAPTER-BODY";
+	const registry = fakeRegistry({
+		llm: chatModel(),
+		llmMessages: [
+			{ ...llmMessage([]), stopReason: "error", errorMessage: body },
+		],
+		auth: { fake: credential },
+	});
+	const result = await SERVICE(
+		registry,
+		config({
+			mode: "auto-llm",
+			classifierModel: `missing/${"x".repeat(1200)}`,
+		}),
+	).judge(request());
+
+	assert.equal(result.stopReason, "error");
+	assert.deepEqual(result.answers, {});
+	assert.equal(registry.llmCalls.length, 1);
+	assert.equal(registry.nativeCalls.length, 0);
+	const message = result.errorMessage ?? "";
+	assert.match(message, /\(llm: failed; \[REDACTED\]: unavailable\)$/);
+	for (const hidden of [credential, body]) assert.ok(!message.includes(hidden));
+});
+
+test("judge uses both outcome categories when detailed automatic summary exceeds the limit", async () => {
+	const credential = "QQ...";
+	const ref = `missing/${"x".repeat(227)}QQ${"y".repeat(1200)}`;
+	const registry = fakeRegistry({
+		llm: chatModel(),
+		llmMessages: [
+			{ ...llmMessage([]), stopReason: "error", errorMessage: "PRIVATE-BODY" },
+		],
+		auth: { fake: credential },
+	});
+	const result = await SERVICE(
+		registry,
+		config({ mode: "auto-llm", classifierModel: ref }),
+	).judge(request());
+
+	assert.equal(result.stopReason, "error");
+	assert.equal(result.model, "fake/fake-model");
+	assert.deepEqual(result.answers, {});
+	assert.equal(registry.llmCalls.length, 1);
+	assert.equal(registry.nativeCalls.length, 0);
+	const message = result.errorMessage ?? "";
+	assert.match(message, /\(llm: failed; classifier: unavailable\)$/);
+	assert.ok(message.length <= 1024);
+	for (const hidden of [credential, "missing/", "PRIVATE-BODY"])
+		assert.ok(!message.includes(hidden));
 });
 
 test("discovery and metadata failures hide upstream bodies and settle safely", async () => {

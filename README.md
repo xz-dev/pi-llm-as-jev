@@ -3,7 +3,7 @@
 A Pi extension that exposes one in-process **judgment service** to other
 extensions: it answers typed `choice` / `bool` / `score` questions about JSON
 state, choosing between an independently selected **native Pi classifier**
-(Jev by default) and a **discrete LLM backend** built on any tool-calling
+(Jev-preferred automatic discovery) and a **discrete LLM backend** built on any tool-calling
 chat model. Consumers compose questions, pack every necessary fact into
 `state` and consume answers. The service is **stateless**: no result cache,
 no in-flight joins, no evidence subdivision, no checkpoints, no session
@@ -191,12 +191,12 @@ publishes partial final answers.
 ### Calibration limits (important)
 
 Native numeric fields mean **whatever the classifier's adapter defines**.
-Jev reports measured choice probabilities/confidence; an explicitly selected
-non-Jev classifier reports whatever its Pi adapter defines — the service
-uses those fields as-is, validates their ranges, and never invents missing
-numbers or converts between scales. **These values are not claimed to be
-uniformly calibrated across models.** Pick thresholds per model; a
-`minConfidence` tuned on one classifier does not transfer to another.
+Jev reports measured choice probabilities/confidence. For any non-Jev
+classifier, whether selected explicitly or discovered automatically, the
+service uses the Pi adapter's fields as-is, validates their ranges, and never
+invents missing numbers or converts between scales. **These values are not
+claimed to be uniformly calibrated across models.** Pick thresholds per
+model; a `minConfidence` tuned on one classifier does not transfer to another.
 
 ## Discrete LLM backend and numeric fidelity
 
@@ -252,13 +252,23 @@ Windows path separators):
   successes, and invalid requests, caller cancellation and local faults
   never trigger failover. `classifier` and `llm` never switch to the other
   backend.
-- **Jev is the default native candidate** (`typesafe`, `openrouter`,
-  `cloudflare-workers-ai`, `vercel-ai-gateway`, `opencode` priority).
-  Omitting `classifierModel` keeps that discovery. An explicit selection is
-  honored exactly — including compatible non-Jev classifiers — and a
-  configured-but-unavailable selection is never silently replaced by
-  another native model (auto may use the LLM; forced classifier errors).
-- Removing `classifierModel` restores default Jev discovery without
+- **Automatic classifier discovery.** Omitting `classifierModel` first
+  keeps the Jev preference (`typesafe`, `openrouter`,
+  `cloudflare-workers-ai`, `vercel-ai-gateway`, `opencode` priority). When
+  no Jev is available, the service picks the first remaining Pi classifier
+  by the full `provider/modelid` string, using ascending UTF-16 code-unit
+  order (independent of locale). This lets a setup with only Clef, Kev, Luna
+  or another Pi-listed classifier use the native backend without setting
+  `classifierModel`. The order is a tie-breaker, not a quality ranking.
+  Each operation attempts **at most one** classifier. If that attempt fails,
+  automatic modes can try an unused LLM backend, never a second classifier.
+  Automatic discovery can change which provider receives judgment state
+  compared with older versions that required Jev. To fix the native model,
+  set `classifierModel`; an unavailable explicit selection is never replaced
+  with another classifier. Use `mode: auto-llm` to prefer the configured LLM
+  while allowing native fallback, or `mode: llm` to require the LLM and never
+  dispatch to a classifier.
+- Removing `classifierModel` restores automatic discovery without
   touching LLM settings.
 - `classifierBaseUrl` (optional, http/https) sends the explicit
   `classifierModel` to a third-party host of the **same API** — for example a
@@ -316,7 +326,10 @@ The overview shows `Mode`, `Classifier`, `LLM`, `Thinking`, each backend's
 effective **idle duration and hard cap (or disabled)** and `Config`, plus a
 migration warning while legacy `timeoutMs` is present. `Mode` shows
 `Auto(classifier)` / `Auto(llm)` / `Auto(None)` (or `Auto-LLM(...)`) over an
-availability snapshot — not a promise of successful inference.
+availability snapshot — not a promise of successful inference. Without an
+explicit `classifierModel`, the `Classifier` row shows `Automatic` with the
+resolved reference (or unavailable); an explicit selection shows its exact
+reference instead.
 
 Both pickers are searchable, alphabetically ordered by `provider/modelid`,
 with the configured model preselected. The native list excludes this

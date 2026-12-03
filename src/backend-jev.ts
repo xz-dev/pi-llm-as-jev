@@ -2,11 +2,12 @@
  * Native classifier backend (design D3, version two waiting contract).
  *
  * Selection honors an explicit `classifierModel` (`provider/modelid`)
- * exactly — including compatible non-Jev models — and otherwise falls back
- * to Jev identity/provider-priority discovery. This plugin's `llm-as-jev`
- * emulation provider is never a native candidate. Dispatch goes through
- * `modelRegistry.classify()` so authentication, credentials and usage stay
- * owned by the host registry.
+ * exactly — including compatible non-Jev models. With no explicit model,
+ * discovery prefers Jev by provider priority, then selects an available
+ * non-Jev classifier by full `provider/modelid` order if no Jev is available.
+ * This plugin's `llm-as-jev` emulation provider is never a native candidate.
+ * Dispatch goes through `modelRegistry.classify()` so authentication,
+ * credentials and usage stay owned by the host registry.
  *
  * Handoff to core: after `resolveNativeClassifier` picks a model, dispatch
  * MUST go through `classifyWithModel` with that already-selected model so a
@@ -80,8 +81,8 @@ export function isJevClassifierModel(model: AnyClassifierModel): boolean {
 }
 
 /**
- * Pick one Jev classifier by provider priority, then `provider/id`
- * codepoint order as a deterministic tiebreak. Returns undefined when no
+ * Pick one Jev classifier by provider priority, then compare provider and
+ * model ID separately by UTF-16 code units. Returns undefined when no
  * candidate is a Jev identity.
  */
 export function selectJevModel(
@@ -99,9 +100,30 @@ export function selectJevModel(
 			);
 		}
 		if (a.provider !== b.provider) return a.provider < b.provider ? -1 : 1;
-		// Codepoint compare: localeCompare ordering is locale-dependent.
+		// Compare strings directly so the result does not depend on locale.
 		return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 	})[0];
+}
+
+/**
+ * Pick the smallest full `provider/modelid` reference by UTF-16 code units,
+ * independent of registry enumeration order and locale. Use this tie-break
+ * only when no Jev is available; it is not a quality ranking. Returns
+ * undefined when no candidate exists.
+ */
+export function selectAnyClassifierModel(
+	models: readonly AnyClassifierModel[],
+): AnyClassifierModel | undefined {
+	let best: AnyClassifierModel | undefined;
+	let bestRef: string | undefined;
+	for (const model of models) {
+		const ref = `${model.provider}/${model.id}`;
+		if (bestRef === undefined || ref < bestRef) {
+			best = model;
+			bestRef = ref;
+		}
+	}
+	return best;
 }
 
 /**
@@ -165,7 +187,11 @@ function splitReference(value: string): {
  * Missing/unavailable references return a structured error that names the
  * selection and never substitutes another native model.
  *
- * No reference: retain Jev identity + provider-priority discovery.
+ * No reference: retain Jev identity + provider-priority discovery. When no
+ * Jev identity is available, fall back to the smallest `provider/modelid`
+ * reference in the same eligible snapshot (ordinal comparison, independent
+ * of registry enumeration order). One candidate is selected, never a queue:
+ * a failing default never retries another classifier within one resolution.
  */
 export async function resolveNativeClassifier(
 	registry: JevRegistry,
@@ -210,11 +236,13 @@ export async function resolveNativeClassifier(
 		};
 	}
 	const jev = selectJevModel(compatible);
-	return jev
-		? { model: jev }
+	if (jev) return { model: jev };
+	const fallback = selectAnyClassifierModel(compatible);
+	return fallback
+		? { model: fallback }
 		: {
 				error:
-					"No Jev classifier model is available from any configured provider",
+					"No native classifier model is available from any configured provider",
 			};
 }
 

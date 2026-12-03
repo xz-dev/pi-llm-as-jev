@@ -49,6 +49,11 @@ import { isContextOverflow, publicErrorMessage } from "./pipeline.js";
 import { accepted, type ThresholdPolicy, validateAnswer } from "./policy.js";
 import {
 	type AuthResolvingRegistry,
+	credentialValuesFromAuth,
+	type DiagnosticCandidate,
+	RedactionError,
+	redactBoundedDiagnostic,
+	redactDiagnostic,
 	redactJson,
 	redactString,
 } from "./redaction.js";
@@ -185,10 +190,36 @@ function unavailableSummary(mode: JudgmentMode): string {
 		: "no selected/default native classifier is available and no LLM model is configured (llm-as-jev.json: model)";
 }
 
-/** Bounded per-candidate outcome text for a both-failed summary (already redacted). */
-function boundedOutcome(text: string): string {
-	const oneLine = text.replace(/\s+/g, " ").trim();
-	return oneLine.length > 240 ? `${oneLine.slice(0, 237)}...` : oneLine;
+const MAX_AUTOMATIC_DIAGNOSTIC_LENGTH = 1024;
+
+type AutomaticFailureDiagnostic = {
+	head: string;
+	failures: {
+		backend: "classifier" | "llm";
+		model: string;
+		summary: string;
+		unavailable: boolean;
+	}[];
+};
+
+function automaticDiagnosticCandidate(
+	{ head, failures }: AutomaticFailureDiagnostic,
+	compact: boolean,
+): DiagnosticCandidate {
+	let text = `${head} (`;
+	const requiredReasons: [number, number][] = [];
+	for (const [
+		index,
+		{ backend, model, summary, unavailable },
+	] of failures.entries()) {
+		if (index > 0) text += "; ";
+		text += `${backend}${!compact && model ? ` ${model}` : ""}: `;
+		const reason = compact ? (unavailable ? "unavailable" : "failed") : summary;
+		requiredReasons.push([text.length, text.length + reason.length]);
+		text += reason;
+	}
+	// Order identifies both attempts even if a backend label must be masked.
+	return { text: `${text})`, requiredReasons };
 }
 
 const resultShell = (
@@ -477,10 +508,10 @@ export function createJudgmentService(runtime: ServiceRuntime): CreatedService {
 		try {
 			const auth = await bounded(
 				runtime.registry.getAuth(providerId).then((resolved) => {
-					// Retain even late keys for redaction, never for late dispatch.
-					const key = resolved?.auth?.apiKey;
-					if (typeof key === "string" && key.length > 0)
-						secrets = [...new Set([...secrets, key])];
+					// Retain even late credentials for redaction, never for late dispatch.
+					const values = credentialValuesFromAuth(resolved?.auth);
+					if (values.length > 0)
+						secrets = [...new Set([...secrets, ...values])];
 					return resolved;
 				}),
 				signal,
@@ -501,7 +532,7 @@ export function createJudgmentService(runtime: ServiceRuntime): CreatedService {
 
 	/**
 	 * Resolve ONE backend family lazily. Native: explicit selection honored
-	 * exactly, else default Jev discovery; resolveNativeClassifier never
+	 * exactly, else automatic discovery; resolveNativeClassifier never
 	 * substitutes another native model for a missing explicit selection.
 	 */
 	async function resolveCandidate(
@@ -693,32 +724,50 @@ export function createJudgmentService(runtime: ServiceRuntime): CreatedService {
 		async judge(rawReq, rawOpts): Promise<JudgeResult> {
 			const controller = new AbortController();
 			active.add(controller);
+			let result: Awaited<ReturnType<typeof judgeInner>>;
 			try {
 				const signal = rawOpts?.signal
 					? AbortSignal.any([rawOpts.signal, controller.signal])
 					: controller.signal;
 				const blocked = runtime.settingsBlock?.();
-				if (blocked !== undefined)
-					return {
-						...resultShell("llm", ""),
-						stopReason: "error",
-						errorMessage: redactString(blocked, secrets),
-					};
-				return await judgeInner(rawReq, { ...rawOpts, signal });
+				result =
+					blocked === undefined
+						? await judgeInner(rawReq, { ...rawOpts, signal })
+						: {
+								...resultShell("llm", ""),
+								stopReason: "error",
+								errorMessage: blocked,
+							};
 			} catch (error) {
-				return {
+				result = {
 					...resultShell("llm", ""),
 					stopReason: "error",
-					errorMessage: redactString(
-						publicErrorMessage(
-							error instanceof Error ? error.message : String(error),
-						),
-						secrets,
+					errorMessage: publicErrorMessage(
+						error instanceof Error ? error.message : String(error),
 					),
 				};
 			} finally {
 				active.delete(controller);
 			}
+			if ("automaticDiagnostic" in result) {
+				// Late auth can add credentials while judgeInner() settles. Render
+				// once here so masking and the final size limit use the same set.
+				const { automaticDiagnostic, judgment } = result;
+				return {
+					...judgment,
+					errorMessage: redactBoundedDiagnostic(
+						automaticDiagnosticCandidate(automaticDiagnostic, false),
+						automaticDiagnosticCandidate(automaticDiagnostic, true),
+						secrets,
+						MAX_AUTOMATIC_DIAGNOSTIC_LENGTH,
+					),
+				};
+			}
+			if (result.errorMessage === undefined) return result;
+			return {
+				...result,
+				errorMessage: redactDiagnostic(result.errorMessage, secrets),
+			};
 		},
 	};
 
@@ -789,7 +838,10 @@ export function createJudgmentService(runtime: ServiceRuntime): CreatedService {
 	async function judgeInner(
 		rawReq: unknown,
 		rawOpts: JudgeOptions | undefined,
-	): Promise<JudgeResult> {
+	): Promise<
+		| JudgeResult
+		| { judgment: JudgeResult; automaticDiagnostic: AutomaticFailureDiagnostic }
+	> {
 		const config = structuredClone(runtime.config());
 		// Admit synchronously before setup: caller-owned JSON/policy can change
 		// during an await, but every attempt must evaluate this same snapshot.
@@ -830,7 +882,7 @@ export function createJudgmentService(runtime: ServiceRuntime): CreatedService {
 			perQuestion: opts.thresholds ?? {},
 		};
 		const route = backendRoute(config.mode);
-		const failures: string[] = [];
+		const failures: AutomaticFailureDiagnostic["failures"] = [];
 		let unavailableOnly = true;
 		let outcome: AttemptOutcome | undefined;
 		let resolvedFailure: JudgeResult | undefined;
@@ -858,9 +910,12 @@ export function createJudgmentService(runtime: ServiceRuntime): CreatedService {
 			}
 			if (!outcome.failover || route.length === 1) return outcome.result;
 			flight.retired = true;
-			failures.push(
-				`${backend}${outcome.result.model ? ` ${outcome.result.model}` : ""}: ${boundedOutcome(outcome.summary)}`,
-			);
+			failures.push({
+				backend,
+				model: outcome.result.model,
+				summary: outcome.summary,
+				unavailable: outcome.unavailable === true,
+			});
 			unavailableOnly &&= outcome.unavailable === true;
 			if (!outcome.unavailable) resolvedFailure = outcome.result;
 		}
@@ -873,12 +928,14 @@ export function createJudgmentService(runtime: ServiceRuntime): CreatedService {
 			? unavailableSummary(config.mode)
 			: "both automatic backend attempts failed";
 		return {
-			...terminal,
-			answers: {},
-			dropped: [],
-			stopReason: "error",
-			contextOverflow: outcome?.result.contextOverflow,
-			errorMessage: redactString(`${head} (${failures.join("; ")})`, secrets),
+			judgment: {
+				...terminal,
+				answers: {},
+				dropped: [],
+				stopReason: "error",
+				contextOverflow: outcome?.result.contextOverflow,
+			},
+			automaticDiagnostic: { head, failures },
 		};
 	}
 
@@ -972,7 +1029,9 @@ export function createJudgmentService(runtime: ServiceRuntime): CreatedService {
 						stopReason: "error",
 						errorMessage: redactString(resolved.error, secrets),
 					},
-					redactString(resolved.error, secrets),
+					// Render the aggregate from the original reason, not from a
+					// string that already contains a redaction marker.
+					resolved.error,
 					true,
 				);
 			}
@@ -1009,7 +1068,21 @@ export function createJudgmentService(runtime: ServiceRuntime): CreatedService {
 				);
 
 			const attemptSecrets = [...secrets];
-			const redacted = redactJson(request, attemptSecrets);
+			let redacted: JudgeRequest;
+			try {
+				redacted = {
+					state: redactJson(request.state, attemptSecrets),
+					questions: redactJson(request.questions, attemptSecrets),
+				};
+			} catch (error) {
+				if (!(error instanceof RedactionError)) throw error;
+				return terminal({
+					...resultShell(backend, modelId),
+					capacity,
+					stopReason: "error",
+					errorMessage: redactDiagnostic(error.message, attemptSecrets),
+				});
+			}
 			// Redaction may rename schema keys. Reject ambiguity rather than
 			// silently merging questions/labels or sending a credential as a key.
 			if (
@@ -1032,8 +1105,10 @@ export function createJudgmentService(runtime: ServiceRuntime): CreatedService {
 					...resultShell(backend, modelId),
 					capacity,
 					stopReason: "error",
-					errorMessage:
+					errorMessage: redactDiagnostic(
 						"question schema is ambiguous or invalid after credential redaction",
+						attemptSecrets,
+					),
 				});
 			const context: ClassifierContext = {
 				state: redacted.state,

@@ -152,10 +152,11 @@ const DISPLAY_MODES: Record<string, string> = {
 /**
  * Multi-line read-only overview: mode (with the automatic-mode suffix over
  * the availability snapshot), the two model slots, thinking level and
- * config path. `Jev` names default discovery, `None` an unconfigured slot;
- * configured references are retained and marked unavailable rather than
- * appearing unset. The warning names a relevant settings command and, for
- * forced modes, that the other backend is never selected automatically.
+ * config path. `Automatic` identifies classifier discovery, and `None`
+ * indicates an unconfigured LLM. Configured references are retained and
+ * marked unavailable rather than appearing unset. The warning names a
+ * relevant settings command and, for forced modes, explains that the other
+ * backend is never selected automatically.
  */
 export function formatStatus({
 	config,
@@ -192,8 +193,8 @@ export function formatStatus({
 				: `${config.classifierModel} (unavailable)`;
 	} else {
 		classifierRow = usableClassifier
-			? `Jev (default: ${usableClassifier})`
-			: "Jev (unavailable)";
+			? `Automatic (${usableClassifier})`
+			: "Automatic (unavailable)";
 	}
 
 	let llmRow: string;

@@ -1,8 +1,9 @@
 /**
  * Task 5.1 native selector tests: explicit `classifierModel` reference
  * selection (including non-Jev and slash-containing ids), wrong-type/missing/
- * own-emulation exclusion, default Jev discovery fallback, and pinned-model
- * dispatch (`classifyWithModel`) that never rediscovers a different model.
+ * own-emulation exclusion, generalized default discovery (Jev-preferred,
+ * then ordinal non-Jev fallback), and pinned-model dispatch
+ * (`classifyWithModel`) that never rediscovers a different model.
  */
 
 import assert from "node:assert/strict";
@@ -149,12 +150,14 @@ test("own emulation provider is rejected even when explicitly referenced", async
 });
 
 // ---------------------------------------------------------------------------
-// Default discovery without an explicit reference (Jev preference retained)
+// Default discovery without an explicit reference (Jev-preferred, then
+// ordinal non-Jev fallback)
 // ---------------------------------------------------------------------------
 
-test("no explicit reference keeps Jev provider-priority discovery", async () => {
+test("no explicit reference keeps Jev provider-priority discovery with mixed candidates", async () => {
 	const registry = new FakeRegistry();
 	registry.available = [
+		classifier("openrouter", "jaredpalmer/kev-4b"),
 		classifier("opencode", "jev-1.13"),
 		classifier("typesafe", "jev-latest"),
 	];
@@ -162,14 +165,77 @@ test("no explicit reference keeps Jev provider-priority discovery", async () => 
 	assert.ok("model" in resolved);
 	if ("model" in resolved) {
 		assert.equal(resolved.model.provider, "typesafe");
+		assert.equal(resolved.model.id, "jev-latest");
 	}
 });
 
-test("no explicit reference does not pick an arbitrary non-Jev classifier", async () => {
+test("no explicit reference selects a non-Jev classifier when it is the only candidate", async () => {
 	const registry = new FakeRegistry();
 	registry.available = [classifier("openrouter", "jaredpalmer/kev-4b")];
 	const resolved = await resolveNativeClassifier(registry, {});
+	assert.ok("model" in resolved);
+	if ("model" in resolved) {
+		assert.equal(resolved.model.provider, "openrouter");
+		assert.equal(resolved.model.id, "jaredpalmer/kev-4b");
+	}
+});
+
+test("non-Jev fallback ordering is ordinal and independent of catalog order", async () => {
+	const candidates = [
+		classifier("openrouter", "respan/span-01"),
+		classifier("cloudflare-workers-ai", "@cf/cloudflare/clef"),
+		classifier("openrouter", "jaredpalmer/kev-4b"),
+	];
+	for (const ordered of [candidates, [...candidates].reverse()]) {
+		const registry = new FakeRegistry();
+		registry.available = ordered;
+		const resolved = await resolveNativeClassifier(registry, {});
+		assert.ok("model" in resolved);
+		if ("model" in resolved) {
+			// "cloudflare-workers-ai/@cf/cloudflare/clef" is the smallest ordinal reference.
+			assert.equal(resolved.model.provider, "cloudflare-workers-ai");
+			assert.equal(resolved.model.id, "@cf/cloudflare/clef");
+		}
+	}
+});
+
+test("non-Jev fallback compares the full provider/modelid reference ordinally", async () => {
+	const lowerProvider = classifier("a", "z");
+	const lowerReference = classifier("a-b", "x");
+	const registry = new FakeRegistry();
+	// "a" sorts first by provider alone, but '-' sorts before '/' in full references.
+	for (const available of [
+		[lowerProvider, lowerReference],
+		[lowerReference, lowerProvider],
+	]) {
+		registry.available = available;
+		assert.deepEqual(await resolveNativeClassifier(registry, {}), {
+			model: lowerReference,
+		});
+	}
+});
+
+test("default discovery excludes the own emulation provider", async () => {
+	const registry = new FakeRegistry();
+	registry.available = [classifier("llm-as-jev", "fake/fake-model")];
+	const resolved = await resolveNativeClassifier(registry, {});
 	assert.ok("error" in resolved);
+	if ("error" in resolved) {
+		assert.match(resolved.error, /no native classifier/i);
+	}
+});
+
+test("default discovery falls back past emulation to a real classifier", async () => {
+	const registry = new FakeRegistry();
+	registry.available = [
+		classifier("llm-as-jev", "fake/fake-model"),
+		classifier("openrouter", "jaredpalmer/kev-4b"),
+	];
+	const resolved = await resolveNativeClassifier(registry, {});
+	assert.ok("model" in resolved);
+	if ("model" in resolved) {
+		assert.equal(resolved.model.provider, "openrouter");
+	}
 });
 
 // ---------------------------------------------------------------------------

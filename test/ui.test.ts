@@ -29,7 +29,7 @@ const config = (overrides: Partial<JudgmentConfig> = {}): JudgmentConfig => ({
 // mode-aware warning. No registry/auth/file access (pure).
 // ---------------------------------------------------------------------------
 
-test("default usable Jev shows Auto(classifier), its reference and LLM None", () => {
+test("automatic usable Jev shows Auto(classifier), its reference and LLM None", () => {
 	const overview = formatStatus({
 		config: config({ mode: "auto", thinkingLevel: "low" }),
 		availability: { classifier: "typesafe/jev-1.13" },
@@ -38,23 +38,38 @@ test("default usable Jev shows Auto(classifier), its reference and LLM None", ()
 	assert.match(overview.text, /^Mode\s+Auto\(classifier\)$/m);
 	assert.match(
 		overview.text,
-		/^Classifier\s+Jev \(default: typesafe\/jev-1\.13\)$/m,
+		/^Classifier\s+Automatic \(typesafe\/jev-1\.13\)$/m,
 	);
 	assert.match(overview.text, /^LLM\s+None$/m);
 	assert.match(overview.text, /^Thinking\s+low$/m);
 	assert.match(overview.text, /\/home\/u\/\.pi\/agent\/llm-as-jev\.json/);
-	// Default Jev usable: no missing-backend warning.
+	// Automatic selection usable: no missing-backend warning.
 	assert.equal(overview.warning, undefined);
 });
 
-test("unavailable Jev with a usable configured LLM shows Auto(llm)", () => {
+test("automatic non-Jev selection shows its actual reference", () => {
+	const overview = formatStatus({
+		config: config({ mode: "auto" }),
+		availability: { classifier: "openrouter/jaredpalmer/kev-4b" },
+		configPath: "/p",
+	});
+	assert.match(overview.text, /^Mode\s+Auto\(classifier\)$/m);
+	assert.match(
+		overview.text,
+		/^Classifier\s+Automatic \(openrouter\/jaredpalmer\/kev-4b\)$/m,
+	);
+	assert.doesNotMatch(overview.text, /unavailable/);
+	assert.equal(overview.warning, undefined);
+});
+
+test("unavailable automatic selection with a usable configured LLM shows Auto(llm)", () => {
 	const overview = formatStatus({
 		config: config({ mode: "auto", model: "openai/gpt-5" }),
 		availability: { llm: "openai/gpt-5" },
 		configPath: "/p",
 	});
 	assert.match(overview.text, /^Mode\s+Auto\(llm\)$/m);
-	assert.match(overview.text, /^Classifier\s+Jev \(unavailable\)$/m);
+	assert.match(overview.text, /^Classifier\s+Automatic \(unavailable\)$/m);
 	assert.match(overview.text, /^LLM\s+openai\/gpt-5$/m);
 	assert.equal(overview.warning, undefined);
 });
@@ -107,7 +122,7 @@ test("Auto(None): unconfigured LLM stays None while configured refs mark unavail
 		configPath: "/tmp/x/llm-as-jev.json",
 	});
 	assert.match(none.text, /^Mode\s+Auto\(None\)$/m);
-	assert.match(none.text, /^Classifier\s+Jev \(unavailable\)$/m);
+	assert.match(none.text, /^Classifier\s+Automatic \(unavailable\)$/m);
 	assert.match(none.text, /^LLM\s+None$/m);
 	// Warning names BOTH settings entries.
 	assert.match(none.warning ?? "", /\/llm-as-jev classifier/);

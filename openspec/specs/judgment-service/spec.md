@@ -108,13 +108,25 @@ Timeout SHALL cancel cooperative work and settle even when an adapter ignores ca
 - **THEN** the alternate receives 30,000 ms from its own admission without subtracting primary time
 
 ### Requirement: Backend selection
-Modes SHALL remain `auto`, `auto-llm`, `classifier` and `llm`. `auto` SHALL prefer the selected/default native classifier; `auto-llm` SHALL prefer the independently configured LLM. Forced modes SHALL never switch family. An explicit native model SHALL be honored exactly, including compatible non-Jev classifiers; an unavailable explicit model SHALL NOT be silently replaced by another native model. Omitted native selection SHALL retain existing Jev discovery. The emulation provider SHALL remain excluded from native selection. Compatibility SHALL require the defined answer and numerical-field semantics, not an assumption that every classifier has uniformly calibrated confidence. Availability SHALL come from Pi's registry. LLM model/thinking SHALL NOT inherit main-session settings.
+Modes SHALL remain `auto`, `auto-llm`, `classifier` and `llm`. `auto` SHALL prefer the selected/default native classifier; `auto-llm` SHALL prefer the independently configured LLM. Forced modes SHALL never switch family. An explicit native model SHALL be honored exactly, including compatible non-Jev classifiers; an unavailable explicit model SHALL NOT be silently replaced by another native model. When `classifierModel` is omitted, selection SHALL first apply the existing Jev identity and provider priority rules. If no Jev model is available, selection SHALL use the first remaining available classifier in ascending, locale-independent `provider/modelid` order, regardless of registry enumeration order. The emulation provider SHALL remain excluded from native selection. Compatibility SHALL require the defined answer and numerical-field semantics, not an assumption that every classifier has uniformly calibrated confidence. Availability SHALL come from Pi's registry. LLM model/thinking SHALL NOT inherit main-session settings.
 
 Automatic modes SHALL consider each family at most once, sequentially. Missing/unavailable candidates, discovery/auth/provider errors, invalid output after the allowed repair, confirmed context overflow and timeout SHALL permit the unused alternate. Invalid requests/policy, caller cancellation, navigation and local consumer faults SHALL remain terminal. Valid negative answers and all-dropped native results SHALL count as success. Every alternate SHALL evaluate the complete immutable request, not a partial prefix or suffix. No operation SHALL rewrite settings or pin the last successful family for the next operation. Each attempt SHALL retain its selected full model identity through questions and repair.
 
 #### Scenario: Default auto with Jev available
 - **WHEN** mode is auto, no explicit classifier is configured and an available Jev-family model succeeds
 - **THEN** it answers with its actual classifier identity and no LLM dispatch
+
+#### Scenario: Automatic discovery preserves the existing Jev preference
+- **WHEN** `classifierModel` is unset and Pi lists both Jev and non-Jev classifiers as available
+- **THEN** automatic discovery selects the same Jev model it would have selected if only the Jev models were listed
+
+#### Scenario: Default auto with only non-Jev classifiers
+- **WHEN** mode is `auto`, `classifierModel` is unset, no Jev is available, and Pi lists one or more other available classifiers
+- **THEN** the service attempts only the first eligible classifier in ascending `provider/modelid` order, and if it succeeds, returns its actual identity without calling the LLM
+
+#### Scenario: Classifier entry shares an ID with a chat entry
+- **WHEN** discovery selects a Pi classifier whose `provider/modelid` also exists in Pi's chat catalog
+- **THEN** the native attempt uses Pi's classifier operation for the selected classifier entry, not the chat operation
 
 #### Scenario: Explicit non-Jev classifier
 - **WHEN** a compatible non-Jev classifier is explicitly configured and available
@@ -141,8 +153,8 @@ Automatic modes SHALL consider each family at most once, sequentially. Missing/u
 - **THEN** it errors without another native model or LLM attempt
 
 #### Scenario: Native runtime failure permits one LLM attempt
-- **WHEN** auto's native attempt fails and its configured LLM succeeds
-- **THEN** only the complete LLM answers and actual identity are returned
+- **WHEN** auto's native attempt fails, another native classifier is available, and its configured LLM succeeds
+- **THEN** no second classifier is attempted, and only the complete LLM answers and actual identity are returned
 
 #### Scenario: Selected identity survives registry changes
 - **WHEN** registry results change between questions or during repair
@@ -154,7 +166,7 @@ Automatic modes SHALL consider each family at most once, sequentially. Missing/u
 
 #### Scenario: Auto-llm with no usable LLM
 - **WHEN** auto-llm's LLM is unset, unknown or lacks credentials, and selected/default native is usable
-- **THEN** native answers without main-model substitution or disabling default Jev discovery
+- **THEN** native answers without main-model substitution or disabling automatic classifier discovery
 
 #### Scenario: LLM runtime failure permits one native attempt
 - **WHEN** auto-llm's LLM fails after permitted repair and native succeeds

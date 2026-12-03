@@ -67,7 +67,8 @@ export const LEGACY_TIMEOUT_FIELD = "timeoutMs";
 export interface JudgmentConfig {
 	mode: JudgmentMode;
 	/** Optional explicit native classifier `provider/modelid`. Unset means
-	 * default Jev discovery; an unavailable explicit reference stays selected
+	 * automatic discovery (Jev-preferred, then any classifier); an
+	 * unavailable explicit reference stays selected
 	 * (for diagnostics) and never silently resolves to another native model. */
 	classifierModel?: string;
 	/** Model id portion of `classifierModel`, without the provider prefix. */
@@ -527,7 +528,7 @@ export function loadConfigSync(dir = agentDir()): LoadedConfig {
  *
  * The two model slots are independent: updating one leaves the other
  * untouched. Pass `null` for `classifierModel` or `model` to remove that
- * slot (the classifier slot's removal restores default Jev discovery).
+ * slot (the classifier slot's removal restores automatic discovery).
  */
 export async function saveConfig(
 	update: {

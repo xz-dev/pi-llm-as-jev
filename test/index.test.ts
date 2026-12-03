@@ -483,19 +483,58 @@ test("bare command and `status` show the overview without picker, write or infer
 			assert.match(overview.message, /^Mode\s+Auto\(classifier\)$/m);
 			assert.match(
 				overview.message,
-				/^Classifier\s+Jev \(default: typesafe\/jev-1\.13\)$/m,
+				/^Classifier\s+Automatic \(typesafe\/jev-1\.13\)$/m,
 			);
 			assert.match(overview.message, /^LLM\s+None$/m);
 			assert.match(overview.message, /^Thinking\s+off$/m);
-			// No missing-backend warning while default Jev is usable.
+			// No missing-backend warning while the automatic selection is usable.
 			assert.ok(
 				pi.uiNotifications.every((n) => n.type !== "warning"),
-				"no warning when default Jev is usable",
+				"no warning when the automatic classifier is usable",
 			);
 		}
 		// Read-only: no settings file, no inference, no llm open side effects.
 		await assert.rejects(
 			fs.readFile(path.join(agentDir!, "llm-as-jev.json")),
+			/ENOENT/,
+			"status must not create a missing settings file",
+		);
+		assert.equal(nativeCalls.length, 0, "no native inference dispatched");
+		assert.equal(llmCalls, 0, "no LLM inference dispatched");
+	});
+});
+
+test("bare command and `status` report automatic non-Jev discovery read-only", async () => {
+	await withAgentDir(async () => {
+		chatModels = [chatModel("fake", "alpha")];
+		// No Jev anywhere: automatic resolution falls to the only non-Jev
+		// classifier, and the overview must show its actual reference.
+		nativeModels = [nativeModel("native", "kev-2.1")];
+		const { pi, fire } = await freshExtension();
+		await fire("session_start");
+		const handler = pi.commands.get("llm-as-jev");
+		assert.ok(handler);
+		for (const args of ["", "status"]) {
+			pi.uiNotifications.length = 0;
+			pi.customCalls = 0;
+			await handler.handler(args, pi.makeCtx());
+			assert.equal(pi.customCalls, 0, `no picker for ${JSON.stringify(args)}`);
+			const overview = pi.uiNotifications.find((n) =>
+				n.message.startsWith("LLM-as-Jev\n"),
+			);
+			assert.ok(overview, "overview emitted");
+			assert.match(overview.message, /^Mode\s+Auto\(classifier\)$/m);
+			assert.match(
+				overview.message,
+				/^Classifier\s+Automatic \(native\/kev-2\.1\)$/m,
+			);
+			assert.ok(
+				pi.uiNotifications.every((n) => n.type !== "warning"),
+				"no warning when the discovered non-Jev classifier is usable",
+			);
+		}
+		await assert.rejects(
+			fs.readFile(path.join(agentDir as string, "llm-as-jev.json")),
 			/ENOENT/,
 			"status must not create a missing settings file",
 		);
@@ -530,7 +569,7 @@ test("overview shows Auto(llm) without picker, writes or inference", async () =>
 		});
 		await fs.writeFile(configPath, before);
 		chatModels = [chatModel("fake", "alpha")];
-		nativeModels = []; // no Jev candidate
+		nativeModels = []; // no native candidate at all
 		const { pi, fire } = await freshExtension();
 		await fire("session_start");
 		const handler = pi.commands.get("llm-as-jev");
@@ -543,7 +582,10 @@ test("overview shows Auto(llm) without picker, writes or inference", async () =>
 			);
 			assert.ok(overview);
 			assert.match(overview.message, /^Mode\s+Auto\(llm\)$/m);
-			assert.match(overview.message, /^Classifier\s+Jev \(unavailable\)$/m);
+			assert.match(
+				overview.message,
+				/^Classifier\s+Automatic \(unavailable\)$/m,
+			);
 			assert.match(overview.message, /^LLM\s+fake\/alpha$/m);
 			assert.ok(pi.uiNotifications.every((n) => n.type !== "warning"));
 			assert.equal(pi.customCalls, 0);
@@ -568,7 +610,7 @@ test("Auto(None) warns to configure either backend without claiming quota checks
 		);
 		assert.ok(overview);
 		assert.match(overview.message, /^Mode\s+Auto\(None\)$/m);
-		assert.match(overview.message, /^Classifier\s+Jev \(unavailable\)$/m);
+		assert.match(overview.message, /^Classifier\s+Automatic \(unavailable\)$/m);
 		assert.match(overview.message, /^LLM\s+None$/m);
 		const warning = pi.uiNotifications.find((n) => n.type === "warning");
 		assert.ok(warning, "missing-backend warning emitted");
@@ -1285,7 +1327,7 @@ test("status rows and availability share one snapshot across discovery", async (
 test("running extension defaults on invalid/unreadable/missing settings and recovers once warned", async () => {
 	await withAgentDir(async () => {
 		const file = path.join(agentDir!, "llm-as-jev.json");
-		nativeModels = [nativeModel("native", "x")];
+		nativeModels = [nativeModel("native", "x"), nativeModel("native", "a")];
 		await fs.writeFile(
 			file,
 			JSON.stringify({ mode: "classifier", classifierModel: "native/x" }),
@@ -1295,7 +1337,10 @@ test("running extension defaults on invalid/unreadable/missing settings and reco
 		const handle = getJudgmentService()!;
 		assert.equal((await handle.availability()).classifier, "native/x");
 		await fs.writeFile(file, '{"classifierModel":"native/x","mode":"bad"}');
-		assert.deepEqual(await handle.availability(), {});
+		// Defaults mean no explicit selection: automatic discovery picks the
+		// ordinally-first catalog classifier `native/a`, never the stale
+		// explicit `native/x`.
+		assert.deepEqual(await handle.availability(), { classifier: "native/a" });
 		assert.equal(
 			pi.uiNotifications.filter((n) => /using default settings/.test(n.message))
 				.length,
@@ -1303,9 +1348,9 @@ test("running extension defaults on invalid/unreadable/missing settings and reco
 		);
 		await fs.rm(file);
 		await fs.mkdir(file);
-		assert.deepEqual(await handle.availability(), {});
+		assert.deepEqual(await handle.availability(), { classifier: "native/a" });
 		await fs.rmdir(file);
-		assert.deepEqual(await handle.availability(), {});
+		assert.deepEqual(await handle.availability(), { classifier: "native/a" });
 		await fs.writeFile(
 			file,
 			JSON.stringify({ mode: "classifier", classifierModel: "native/x" }),

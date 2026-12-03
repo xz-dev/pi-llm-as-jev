@@ -205,6 +205,38 @@ test("result capacity belongs to the terminal attempt's model", async () => {
 	assert.equal(result.capacity?.limits.contextWindow, 8192);
 });
 
+test("non-Jev default discovery discloses the actual classifier and its declared window", async () => {
+	const kev: AnyClassifierModel = {
+		type: "classifier",
+		id: "jaredpalmer/kev-4b",
+		provider: "openrouter",
+		name: "kev",
+		api: "typesafe-system-one",
+		baseUrl: "https://openrouter.ai/api/v1",
+		input: ["text"],
+		contextWindow: 32768,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	} as unknown as AnyClassifierModel;
+	const registry = new Registry(kev);
+	const svc = createJudgmentService({
+		registry,
+		config: () => config({}),
+	});
+	const d = await svc.describeSelection?.();
+	assert.ok(d && !("error" in d), JSON.stringify(d));
+	if ("error" in d) return;
+	assert.equal(d.backend, "classifier");
+	assert.equal(d.model, "openrouter/jaredpalmer/kev-4b");
+	assert.equal(d.limitSource, "model");
+	assert.deepEqual(d.limits, { contextWindow: 32768 });
+	// A successful execution reports the same discovered identity.
+	const result = await svc.judge({ state: {}, questions: Q });
+	assert.equal(result.stopReason, "stop");
+	assert.equal(result.backend, "classifier");
+	assert.equal(result.model, "openrouter/jaredpalmer/kev-4b");
+	assert.equal(result.capacity?.model, "openrouter/jaredpalmer/kev-4b");
+});
+
 test("capacity and availability skip unauthenticated configured LLM without inference", async () => {
 	const registry = new Registry(jev(8192), chat(4096));
 	registry.getAuth = async (provider?: string) =>

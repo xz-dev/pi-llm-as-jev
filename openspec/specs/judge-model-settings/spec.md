@@ -7,7 +7,7 @@ Lets the user independently select a compatible native classifier and an LLM cha
 ## Requirements
 
 ### Requirement: Configuration file
-Settings SHALL remain in Pi's agent-directory `llm-as-jev.json`, read afresh at each configuration-dependent operation. `PI_CODING_AGENT_DIR` SHALL override the home-based directory; when `HOME` is unset, the OS home directory SHALL be used, with Windows separators supported. `mode` SHALL remain `auto` by default with `auto-llm`, `classifier` and `llm` alternatives. Independent `classifierModel`, chat `model`, `thinkingLevel` and exact-model `contextLimits` overrides SHALL remain supported. Model references SHALL split at the first slash; neither slot nor thinking SHALL inherit main-session settings. Missing native selection SHALL retain default Jev discovery, while explicit unknown selections SHALL stay unavailable instead of selecting another native model.
+Settings SHALL remain in Pi's agent-directory `llm-as-jev.json`, read afresh at each configuration-dependent operation. `PI_CODING_AGENT_DIR` SHALL override the home-based directory; when `HOME` is unset, the OS home directory SHALL be used, with Windows separators supported. `mode` SHALL remain `auto` by default with `auto-llm`, `classifier` and `llm` alternatives. Independent `classifierModel`, chat `model`, `thinkingLevel` and exact-model `contextLimits` overrides SHALL remain supported. Model references SHALL split at the first slash; neither slot nor thinking SHALL inherit main-session settings. Missing native selection SHALL use automatic classifier discovery as defined by the judgment service, while explicit unknown selections SHALL stay unavailable instead of selecting another native model.
 
 The existing `classifierBaseUrl` SHALL remain an optional HTTP(S) endpoint override requiring an explicit `classifierModel`. Only this service's selected model copy SHALL use the override; Pi's catalog SHALL remain unchanged and credentials SHALL still come from the selected provider. Trailing slashes SHALL be normalized; a trailing `/systemone` SHALL be removed from System One API bases only, because that adapter appends the path. The endpoint SHALL be frozen with admitted settings. Atomic saves SHALL retain it only while the same explicit classifier remains selected; changing or clearing that selection SHALL remove it. Capacity v2 SHALL use explicit limits or model metadata, not old built-in channel profiles.
 
@@ -99,7 +99,7 @@ For other malformed known fields or unreadable files, the existing all-known-fie
 
 #### Scenario: Clear explicit classifier
 - **WHEN** `classifierModel` is removed from a valid file during a session
-- **THEN** the next native selection uses default Jev discovery without changing LLM settings or reloading
+- **THEN** the next native selection uses automatic classifier discovery without changing LLM settings or reloading
 
 #### Scenario: Hand edit
 - **WHEN** an external edit completes before a new operation
@@ -230,9 +230,9 @@ Both `/llm-as-jev` and `/llm-as-jev status` SHALL display the same read-only ove
 
 The default mode SHALL remain `auto`. Its display SHALL be `Auto(classifier)` when the selected/default native candidate is usable, otherwise `Auto(llm)` when the configured LLM is usable, otherwise `Auto(None)`. Mode `auto-llm` SHALL display `Auto-LLM(llm)` when the configured LLM is usable, otherwise `Auto-LLM(classifier)` when the selected/default native candidate is usable, otherwise `Auto-LLM(None)`. The prefix SHALL preserve the configured preference even when only the alternate is usable. Backend names in the suffix SHALL be complete: `classi` SHALL NOT be used. Forced modes SHALL display `Classifier` or `LLM`, without suggesting automatic switching to the other backend.
 
-An omitted `classifierModel` SHALL continue to mean default Jev discovery and SHALL display `Jev`, not `None`. When default discovery yields a candidate, the classifier row SHALL also show that candidate's actual `provider/modelid`; when unavailable, it SHALL retain `Jev` with an unavailable indication. An explicit classifier SHALL display its exact reference and distinguish an unavailable explicit selection from default discovery. An omitted LLM `model` SHALL display `None`; a configured model missing from Pi's catalog or without usable credentials SHALL retain its reference with an unavailable indication rather than appear unconfigured.
+An omitted `classifierModel` SHALL mean automatic classifier discovery. The classifier row SHALL display `Automatic (<provider/modelid>)` with the actual resolved reference, or `Automatic (unavailable)` when no default classifier is usable. An explicit classifier SHALL display its exact reference and distinguish an unavailable explicit selection from default discovery. An omitted LLM `model` SHALL display `None`; a configured model missing from Pi's catalog or without usable credentials SHALL retain its reference with an unavailable indication rather than appear unconfigured.
 
-The overview SHALL emit a warning when no usable candidate exists for the configured mode. In either automatic mode this means neither candidate is usable; in a forced mode it means the required candidate is unusable even if the other one is available. The warning SHALL name a relevant settings command and, for forced modes, indicate that the other backend is not selected automatically. Missing settings alone SHALL NOT trigger this warning in an automatic mode when default Jev is usable.
+The overview SHALL emit a warning when no usable candidate exists for the configured mode. In either automatic mode this means neither candidate is usable; in a forced mode it means the required candidate is unusable even if the other one is available. The warning SHALL name a relevant settings command and, for forced modes, indicate that the other backend is not selected automatically. Missing settings alone SHALL NOT trigger this warning in an automatic mode when the automatically selected classifier is usable.
 
 The automatic-mode suffix SHALL describe the first usable candidate in a current availability snapshot, not a guarantee of sufficient quota or successful inference and not the outcome of the previous operation. Displaying this overview SHALL NOT add quota checks, change selection precedence or itself trigger failover. Runtime failover SHALL follow the configured automatic mode's judgment-service contract independently of whether the overview has been displayed.
 
@@ -242,15 +242,15 @@ The automatic-mode suffix SHALL describe the first usable candidate in a current
 
 #### Scenario: Status with default Jev available
 - **WHEN** no settings have been saved and Pi reports `typesafe/jev-1.13` as the default available Jev candidate
-- **THEN** the overview shows `Mode` as `Auto(classifier)`, `Classifier` as Jev with `typesafe/jev-1.13`, and `LLM` as `None`, without a missing-backend warning or creating a settings file
+- **THEN** the overview shows `Mode` as `Auto(classifier)`, `Classifier` as `Automatic (typesafe/jev-1.13)`, and `LLM` as `None`, without a missing-backend warning or creating a settings file
 
 #### Scenario: Initial LLM fallback candidate
-- **WHEN** mode is `auto`, default Jev is unavailable, and the configured `openai/gpt-5` LLM is usable
-- **THEN** the overview shows `Auto(llm)`, Jev marked unavailable, and `openai/gpt-5`, without a missing-backend warning
+- **WHEN** mode is `auto`, automatic discovery yields no usable classifier, and the configured `openai/gpt-5` LLM is usable
+- **THEN** the overview shows `Auto(llm)`, `Automatic (unavailable)`, and `openai/gpt-5`, without a missing-backend warning
 
 #### Scenario: Neither backend is usable
-- **WHEN** mode is `auto`, default Jev is unavailable and no LLM is configured
-- **THEN** the overview shows `Auto(None)`, Jev marked unavailable and `LLM` as `None`, and warns the user to configure an available classifier with `/llm-as-jev classifier` or an LLM with `/llm-as-jev llm`
+- **WHEN** mode is `auto`, automatic discovery yields no usable classifier and no LLM is configured
+- **THEN** the overview shows `Auto(None)`, `Automatic (unavailable)` and `LLM` as `None`, and warns the user to configure an available classifier with `/llm-as-jev classifier` or an LLM with `/llm-as-jev llm`
 
 #### Scenario: Status with unavailable explicit classifier
 - **WHEN** mode is `auto`, the explicit `native/missing` classifier is unavailable, another native model exists, and the configured LLM is usable
@@ -287,6 +287,10 @@ The automatic-mode suffix SHALL describe the first usable candidate in a current
 #### Scenario: Status is not a sticky failover report
 - **WHEN** an earlier `auto-llm` operation used the classifier after an LLM runtime error but both candidates remain registry-usable
 - **THEN** a later status overview shows `Auto-LLM(llm)`, describing current configured preference rather than claiming the earlier fallback changed the mode
+
+#### Scenario: Status with an automatic non-Jev selection
+- **WHEN** mode is `auto`, `classifierModel` is unset, no Jev is available, and discovery resolves another Pi classifier
+- **THEN** the overview shows `Auto(classifier)` and `Automatic (<provider/modelid>)` with that classifier's actual reference, without saving the selection or sending an inference request
 
 ### Requirement: Command discoverability
 The extension's command description, argument completions and usage guidance SHALL identify `status`, `llm`, `classifier` and `mode <auto|auto-llm|classifier|llm>` under `/llm-as-jev`. Argument completion SHALL respect the entered prefix and SHALL offer `status`, `llm`, `classifier`, `mode auto`, `mode auto-llm`, `mode classifier` and `mode llm` when the argument prefix is empty. Guidance SHALL NOT advertise `/llm-as-jev-classifier` as a supported command.

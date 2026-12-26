@@ -379,3 +379,7 @@ Verification layers are kept distinct in this repo's records: **unit**
 under `/var/tmp` with pseudo-credential fixture providers, no network), and
 **live inference** (real keys, real spend — never run by CI or agents, only
 by explicit user authorization).
+
+## License
+
+Licensed under [AGPL-3.0-only](LICENSE).

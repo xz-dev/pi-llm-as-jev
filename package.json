@@ -4,6 +4,7 @@
   "type": "module",
   "private": true,
   "description": "Shared Jev-compatible judgment service and LLM classifier for Pi extensions.",
+  "license": "AGPL-3.0-only",
   "engines": { "node": ">=22.19.0" },
   "keywords": ["pi-package", "pi-extension", "classifier"],
   "pi": { "extensions": ["./src/index.ts"] },

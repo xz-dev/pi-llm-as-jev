@@ -8,12 +8,7 @@
  * The main-session model and thinking level are never touched.
  */
 
-import type {
-	Api,
-	ClassifierApi,
-	ClassifierModel,
-	Model,
-} from "@earendil-works/pi-ai";
+import type { ClassifierApi, ClassifierModel } from "@earendil-works/pi-ai";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -30,8 +25,15 @@ import {
 	saveConfig,
 } from "./config.js";
 import { pickFromList } from "./picker.js";
-import { createEmulatedClassifierProvider } from "./provider.js";
-import { type CreatedService, createJudgmentService } from "./service.js";
+import {
+	createEmulatedClassifierProvider,
+	type ProviderRegistry,
+} from "./provider.js";
+import {
+	type CreatedService,
+	createJudgmentService,
+	type ServiceRegistry,
+} from "./service.js";
 import {
 	filterModels,
 	formatStatus,
@@ -42,50 +44,26 @@ import {
 	sortModels,
 } from "./ui.js";
 
-type AnyModel = Model<Api>;
+type HostModelRegistry = ExtensionContext["modelRegistry"];
 type AnyClassifierModel = ClassifierModel<ClassifierApi>;
 
 const SERVICE_KEY = Symbol.for("pi-llm-as-jev:service");
 const EMULATED_ID = "llm-as-jev";
 
-/** Structural slice of the registry the service/backends/provider expect. */
-interface RegistrySlice {
-	getAvailable(): readonly AnyModel[];
-	getModel(provider: string, id: string): AnyModel | undefined;
-	getAvailableOfType(
-		type: "classifier",
-		provider?: string,
-		options?: { signal?: AbortSignal },
-	): Promise<readonly AnyClassifierModel[]>;
-	getAuth(
-		providerId: string,
-	): Promise<{ auth?: { apiKey?: string } } | undefined>;
-	getProviders?(): readonly { id: string }[];
-	checkAuth(providerId: string): Promise<{ source?: string } | undefined>;
-	classify: unknown;
-	streamSimple: unknown;
-}
+type RegistrySlice = ServiceRegistry &
+	ProviderRegistry &
+	Pick<HostModelRegistry, "getAvailable">;
 
-/** The real `ctx.modelRegistry` facade (ModelRegistry) as the host provides it. */
-interface HostModelRegistry {
-	getAll(): readonly AnyModel[];
-	getAvailable(): readonly AnyModel[];
-	find(provider: string, modelId: string): AnyModel | undefined;
-	getAvailableOfType(
-		type: "classifier",
-		provider?: string,
-		options?: { signal?: AbortSignal },
-	): Promise<readonly AnyClassifierModel[]>;
-	getProviderAuth(
-		providerId: string,
-	): Promise<{ auth?: { apiKey?: string }; source?: string } | undefined>;
-	getRegisteredProviderIds(): readonly string[];
-	classify(model: never, context: never, options?: never): Promise<unknown>;
-	streamSimple(
-		model: never,
-		context: never,
-		options?: never,
-	): { result(): Promise<unknown> };
+// Pi exposes a snapshot, not a refresh-completion event. An empty dynamic
+// catalog cannot distinguish a cold start from a provider that lists nothing.
+function emptyDynamicCatalog(
+	host: HostModelRegistry,
+	provider: string,
+): boolean {
+	return (
+		!!host.getProvider(provider)?.refreshModels &&
+		host.getModelsOfType("chat", provider).length === 0
+	);
 }
 
 /**
@@ -119,13 +97,13 @@ function adaptRegistry(host: HostModelRegistry): RegistrySlice {
 			const auth = await host
 				.getProviderAuth(providerId)
 				.catch(() => undefined);
-			return auth?.auth?.apiKey ? { source: auth.source } : undefined;
+			return auth?.auth ? { source: auth.source } : undefined;
 		},
 		// Bind host methods: the facade's classify/streamSimple rely on `this`
 		// (e.g. ModelRegistry.classify → this.runtime.classify); copying the
 		// reference unbound crashes with "undefined is not an object".
-		classify: host.classify.bind(host) as unknown,
-		streamSimple: host.streamSimple.bind(host) as unknown,
+		classify: host.classify.bind(host),
+		streamSimple: host.streamSimple.bind(host),
 	};
 }
 
@@ -135,7 +113,7 @@ export default function extension(pi: ExtensionAPI): void {
 	let context: ExtensionContext | undefined;
 	/** The ADAPTED registry: what the service and provider consume. */
 	let registry: RegistrySlice | undefined;
-	/** The raw host facade, for provider re-registration. */
+	/** A new host registry marks a new service binding. */
 	let host: HostModelRegistry | undefined;
 	let service: CreatedService | undefined;
 	let disposed = false;
@@ -152,11 +130,12 @@ export default function extension(pi: ExtensionAPI): void {
 		const config = loaded.config;
 		if (
 			context &&
-			registry &&
+			host &&
 			!unknownChatWarned &&
 			config.provider &&
 			config.modelId &&
-			!registry.getModel(config.provider, config.modelId)
+			!host.find(config.provider, config.modelId) &&
+			!emptyDynamicCatalog(host, config.provider)
 		) {
 			unknownChatWarned = true;
 			context.ui.notify(
@@ -179,31 +158,38 @@ export default function extension(pi: ExtensionAPI): void {
 		return undefined;
 	}
 
-	// One registration; native metadata/auth/dispatch callbacks read on demand.
-	function registerProvider(): void {
-		if (disposed || !registry) return;
-		pi.registerProvider(
-			createEmulatedClassifierProvider({
-				registry: registry as never,
-				config: getConfig,
-				settingsError: settingsBlock,
-			}),
-		);
-	}
+	// Join Pi's initial provider batch. Late registration can supersede an
+	// in-flight catalog refresh. Advertise nothing until session_start binds Pi.
+	pi.registerProvider(
+		createEmulatedClassifierProvider({
+			get registry() {
+				return registry;
+			},
+			config: getConfig,
+			settingsError: settingsBlock,
+		}),
+	);
 
-	// ---- Service construction on first registry bind. ----
-	function bindRegistry(next: unknown): void {
-		if (disposed) return;
-		host = next as HostModelRegistry;
-		registry = adaptRegistry(host);
-		if (service) return;
+	function bindRegistry(next: HostModelRegistry): void {
+		if (host === next) return;
+		if (host) {
+			configWarned = false;
+			unknownChatWarned = false;
+		}
+		host = next;
+		const bound = adaptRegistry(next);
+		registry = bound;
 		// The service consumes the ADAPTED registry (getModel/getAuth/
 		// getProviders/checkAuth + classify/streamSimple forwarding), never
 		// the raw host facade: the facade lacks those structural members and
 		// dispatching through it fails at runtime.
 		service = createJudgmentService({
-			registry: registry as never,
-			config: getConfig,
+			registry: bound,
+			config: () => {
+				if (registry !== bound)
+					throw new Error("Judge session is no longer active");
+				return getConfig();
+			},
 			settingsBlock,
 		});
 		// Newest activation owns the handle: publish unconditionally. The
@@ -212,7 +198,6 @@ export default function extension(pi: ExtensionAPI): void {
 		// a stale shutdown.
 		const holder = globalThis as Record<symbol, unknown>;
 		holder[SERVICE_KEY] = service;
-		registerProvider();
 	}
 
 	// ---- /llm-as-jev command tree: read-only overview (bare + `status`),
@@ -236,7 +221,7 @@ export default function extension(pi: ExtensionAPI): void {
 			return options.map((o) => ({ label: o, value: o }));
 		},
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
-			context = ctx;
+			if (disposed) return;
 			const config = getConfig();
 			const parts = args.trim().split(/\s+/).filter(Boolean);
 			if (parts[0] === "mode") {
@@ -320,14 +305,29 @@ export default function extension(pi: ExtensionAPI): void {
 		// One shared availability snapshot (service owns native discovery and
 		// LLM catalog/auth checks) — no second native probe here.
 		const loaded = loadConfigSync(dir);
+		const owner = context;
+		const availability = await service.availabilityFor(config);
+		if (disposed || context !== owner) return;
 		const overview = formatStatus({
 			config,
-			availability: await service.availabilityFor(config),
+			availability,
 			configPath: configFilePath(dir),
 			migrationRequired: loaded.migrationRequired,
 		});
 		ctx.ui.notify(overview.text, "info");
-		if (overview.warning) ctx.ui.notify(overview.warning, "warning");
+		if (overview.warning) {
+			const empty =
+				!loaded.migrationRequired &&
+				config.mode !== "classifier" &&
+				config.provider &&
+				emptyDynamicCatalog(ctx.modelRegistry, config.provider);
+			ctx.ui.notify(
+				empty
+					? `${overview.warning}. Pi lists no chat models for this provider. Check access or run pi --refresh --list-models and retry.`
+					: overview.warning,
+				"warning",
+			);
+		}
 	}
 
 	// ---- 8.2/8.3: chat model → thinking level pickers. ----
@@ -518,12 +518,12 @@ export default function extension(pi: ExtensionAPI): void {
 
 	// ---- Lifecycle: registry bind, branch restore, identity-checked dispose. ----
 	async function onSessionNav(_event: unknown, ctx: ExtensionContext) {
+		if (disposed) return;
+		// Navigation cancels work owned by the previous binding, not its replacement.
+		service?.abortAll();
 		context = ctx;
 		bindRegistry(ctx.modelRegistry);
 		getConfig();
-		// Lifecycle navigation cancels all owned in-flight work; the stateless
-		// service restores nothing and never touches historical entries.
-		if (service) service.abortAll();
 	}
 
 	pi.on("session_start", onSessionNav);
@@ -537,6 +537,10 @@ export default function extension(pi: ExtensionAPI): void {
 		const holder = globalThis as Record<symbol, unknown>;
 		if (holder[SERVICE_KEY] === service) delete holder[SERVICE_KEY];
 		disposed = true;
+		service?.abortAll();
+		context = undefined;
+		registry = undefined;
+		host = undefined;
 	});
 }
 

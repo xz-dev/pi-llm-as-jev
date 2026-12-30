@@ -154,6 +154,10 @@ let nativeAnswers: Record<string, unknown> = {};
 
 const fakeHost = {
 	getAll: () => [...chatModels, ...nativeModels] as never,
+	getProvider: (provider: string) =>
+		provider === "fake" ? { refreshModels: async () => {} } : undefined,
+	getModelsOfType: (_type: "chat", provider: string) =>
+		chatModels.filter((m) => m.provider === provider),
 	getAvailable: () => chatModels as never,
 	find: (provider: string, id: string) =>
 		chatModels.find((m) => m.provider === provider && m.id === id),
@@ -197,13 +201,13 @@ function resetCatalog(): void {
 
 let agentDir: string | undefined;
 
-async function withAgentDir<T>(fn: () => Promise<T>): Promise<T> {
+async function withAgentDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
 	agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "llm-as-jev-index-test-"));
 	const prev = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	resetCatalog();
 	try {
-		return await fn();
+		return await fn(agentDir);
 	} finally {
 		process.env.PI_CODING_AGENT_DIR = prev;
 		await fs.rm(agentDir, { recursive: true, force: true });
@@ -1103,7 +1107,137 @@ test("classifier mode with unavailable explicit selection errors without substit
 // Guards
 // ---------------------------------------------------------------------------
 
-test("unknown catalog chat model behaves unconfigured", async () => {
+test("a cold dynamic catalog is unavailable, not an unknown model, until Pi lists chat models", async () => {
+	await withAgentDir(async (dir) => {
+		const file = path.join(dir, "llm-as-jev.json");
+		const model = "fake/family/judge";
+		const settings = JSON.stringify({ model, mode: "llm" });
+		await fs.writeFile(file, settings);
+		chatModels = [chatModel("other", "family/judge")];
+		const { pi, fire } = await freshExtension();
+		const missing = () =>
+			pi.uiNotifications.filter((n) =>
+				/configured chat model.*not in/.test(n.message),
+			);
+		await fire("session_start");
+		const service = getJudgmentService();
+		assert.ok(service);
+		const provider = pi.registeredProviders[0];
+		assert.deepEqual(provider.getAllModels?.(), []);
+		assert.deepEqual(await service.availability(), {});
+		assert.equal(pi.uiNotifications.length, 0);
+		const command = pi.commands.get("llm-as-jev");
+		assert.ok(command);
+		await command.handler("status", pi.makeCtx());
+		assert.ok(
+			pi.uiNotifications.some((n) =>
+				n.message.includes(`${model} (unavailable)`),
+			),
+		);
+		assert.ok(
+			pi.uiNotifications.some(
+				(n) =>
+					n.type === "warning" &&
+					/catalog|lists no chat models/i.test(n.message),
+			),
+		);
+		const unavailable = await service.judge(mixedRequest());
+		assert.equal(unavailable.stopReason, "error");
+		assert.match(
+			unavailable.errorMessage ?? "",
+			/configured LLM model is unavailable/,
+		);
+		assert.equal(missing().length, 0);
+		assert.equal(llmCalls + nativeCalls.length, 0);
+
+		chatModels.push(chatModel("fake", "family/judge"));
+		assert.equal((await service.availability()).llm, model);
+		assert.equal(provider.getAllModels?.()[0]?.id, model);
+		assert.equal(missing().length, 0);
+		chatModels = [chatModel("fake", "different")];
+		assert.deepEqual(await service.availability(), {});
+		await fire("session_tree");
+		assert.deepEqual(provider.getAllModels?.(), []);
+		assert.equal(missing().length, 1);
+		assert.equal(await fs.readFile(file, "utf8"), settings);
+		assert.deepEqual(pi.entries, []);
+	});
+});
+
+test("Pi can inspect the classifier before session_start without a second registration", async () => {
+	await withAgentDir(async (dir) => {
+		await fs.writeFile(
+			path.join(dir, "llm-as-jev.json"),
+			JSON.stringify({ model: "fake/alpha" }),
+		);
+		chatModels = [chatModel("fake", "alpha")];
+		const { pi, fire } = await freshExtension();
+		const provider = pi.registeredProviders[0];
+		assert.ok(provider);
+		assert.deepEqual(provider.getAllModels?.(), []);
+		await fire("session_start");
+		assert.equal(provider.getAllModels?.()[0]?.id, "fake/alpha");
+		await fire("session_tree");
+		assert.equal(pi.registeredProviders.length, 1);
+		const service = getJudgmentService();
+		assert.ok(service);
+		await fire("session_shutdown");
+		assert.deepEqual(provider.getAllModels?.(), []);
+		assert.deepEqual(await service.availability(), {});
+	});
+});
+
+test("a new registry cancels the old judge and replaces both readiness views", async () => {
+	await withAgentDir(async (dir) => {
+		await fs.writeFile(
+			path.join(dir, "llm-as-jev.json"),
+			JSON.stringify({ model: "fake/alpha", mode: "llm" }),
+		);
+		chatModels = [chatModel("fake", "alpha")];
+		const { pi, fire } = await freshExtension();
+		let enter!: () => void;
+		const entered = new Promise<void>((resolve) => {
+			enter = resolve;
+		});
+		let release!: () => void;
+		const blocked = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let lookups = 0;
+		const first = {
+			...fakeHost,
+			getProviderAuth: async () => {
+				lookups++;
+				enter();
+				await blocked;
+				return undefined;
+			},
+		};
+		await fire("session_start", pi.makeCtx({ modelRegistry: first }));
+		const old = getJudgmentService();
+		assert.ok(old);
+		const pending = old.judge(mixedRequest());
+		await entered;
+		await fire("session_start");
+		release();
+		assert.equal((await pending).stopReason, "aborted");
+		assert.deepEqual(await old.availability(), {});
+		const current = getJudgmentService();
+		assert.ok(current);
+		assert.equal((await current.availability()).llm, "fake/alpha");
+		await fire("session_start", pi.makeCtx({ modelRegistry: first }));
+		assert.equal((await old.judge(mixedRequest())).stopReason, "error");
+		assert.deepEqual(await current.availability(), {});
+		assert.equal(
+			pi.registeredProviders[0].getAllModels?.()[0]?.id,
+			"fake/alpha",
+		);
+		assert.equal(lookups, 1, "a retired handle cannot reuse a later binding");
+		assert.equal(llmCalls + nativeCalls.length, 0);
+	});
+});
+
+test("unknown catalog chat model stays configured but unavailable", async () => {
 	await withAgentDir(async () => {
 		await fs.writeFile(
 			path.join(agentDir!, "llm-as-jev.json"),
@@ -1123,7 +1257,12 @@ test("unknown catalog chat model behaves unconfigured", async () => {
 		assert.ok(service);
 		const result = await service.judge(mixedRequest());
 		assert.equal(result.stopReason, "error");
-		assert.match(result.errorMessage ?? "", /no LLM model is configured/);
+		assert.match(
+			result.errorMessage ?? "",
+			/configured LLM model is unavailable/,
+		);
+		assert.equal(result.model, "gone/model");
+		assert.equal(llmCalls, 0);
 	});
 });
 

@@ -42,7 +42,8 @@ export interface ProviderRegistry {
 }
 
 export interface EmulatedClassifierOptions {
-	registry: ProviderRegistry;
+	/** Pi can query the provider before session_start binds its registry. */
+	readonly registry: ProviderRegistry | undefined;
 	config: JudgmentConfig | (() => JudgmentConfig);
 	/** Settings problem blocking inference (e.g. legacy timeout migration). */
 	settingsError?: () => string | undefined;
@@ -106,13 +107,18 @@ async function underlyingAvailable(
  * `emulated` marker only when that provider is ready, and there is no login
  * handler to pollute `/login`.
  */
-export function createEmulatedClassifierProvider({
-	registry,
-	config: source,
-	settingsError,
-}: EmulatedClassifierOptions): Provider {
+export function createEmulatedClassifierProvider(
+	binding: EmulatedClassifierOptions,
+): Provider {
+	const { config: source, settingsError } = binding;
 	const snapshot = () =>
 		structuredClone(typeof source === "function" ? source() : source);
+	const available = async () => {
+		const registry = binding.registry;
+		if (!registry) return undefined;
+		const chat = await underlyingAvailable(registry, snapshot());
+		return registry === binding.registry ? chat : undefined;
+	};
 	return {
 		id: EMULATED_PROVIDER_ID,
 		name: "LLM-as-Jev classifier emulation",
@@ -120,13 +126,11 @@ export function createEmulatedClassifierProvider({
 			apiKey: {
 				name: "Delegated chat credentials",
 				check: async () => {
-					const config = snapshot();
-					const chat = await underlyingAvailable(registry, config);
+					const chat = await available();
 					return chat ? { type: "api_key", source: "delegated" } : undefined;
 				},
 				resolve: async () => {
-					const config = snapshot();
-					const chat = await underlyingAvailable(registry, config);
+					const chat = await available();
 					return chat
 						? {
 								auth: { apiKey: EMULATED_API_KEY },
@@ -140,6 +144,8 @@ export function createEmulatedClassifierProvider({
 		stream: unsupportedChat,
 		streamSimple: unsupportedChat,
 		getAllModels: () => {
+			const registry = binding.registry;
+			if (!registry) return [];
 			const config = snapshot();
 			// ponytail: synchronous model list cannot await the auth check; the
 			// registry's getAvailableOfType filter handles live availability.
@@ -173,11 +179,12 @@ export function createEmulatedClassifierProvider({
 					timestamp: Date.now(),
 				};
 			}
+			const registry = binding.registry;
 			const chat =
 				config.provider && config.modelId
-					? registry.getModel(config.provider, config.modelId)
+					? registry?.getModel(config.provider, config.modelId)
 					: undefined;
-			if (!chat) {
+			if (!registry || !chat) {
 				return {
 					api: model.api,
 					provider: EMULATED_PROVIDER_ID,

@@ -186,8 +186,8 @@ function backendRoute(mode: JudgmentMode): ("classifier" | "llm")[] {
 
 function unavailableSummary(mode: JudgmentMode): string {
 	return mode === "auto-llm"
-		? "no LLM model is configured or usable and no selected/default native classifier is available (llm-as-jev.json: model)"
-		: "no selected/default native classifier is available and no LLM model is configured (llm-as-jev.json: model)";
+		? "no usable LLM model or selected/default native classifier is available (llm-as-jev.json: model)"
+		: "no selected/default native classifier or usable LLM model is available (llm-as-jev.json: model)";
 }
 
 const MAX_AUTOMATIC_DIAGNOSTIC_LENGTH = 1024;
@@ -542,11 +542,15 @@ export function createJudgmentService(runtime: ServiceRuntime): CreatedService {
 	): Promise<Candidate> {
 		if (backend === "llm") {
 			const llm = llmChatModel(config);
-			return llm
-				? { backend: "llm", model: llm }
-				: {
-						error: `${config.mode === "llm" ? "mode is llm but " : ""}no LLM model is configured (llm-as-jev.json: model)`,
-					};
+			if (llm) return { backend: "llm", model: llm };
+			if (config.model)
+				return {
+					error:
+						"the configured LLM model is unavailable in Pi's current catalog (llm-as-jev.json: model)",
+				};
+			return {
+				error: `${config.mode === "llm" ? "mode is llm but " : ""}no LLM model is configured (llm-as-jev.json: model)`,
+			};
 		}
 		const native = await resolveNativeClassifier(
 			runtime.registry,

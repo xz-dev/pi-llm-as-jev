@@ -34,7 +34,8 @@ import type {
 	ToolCall,
 	Usage,
 } from "@earendil-works/pi-ai";
-import { clampThinkingLevel, Type } from "@earendil-works/pi-ai";
+import { clampThinkingLevel } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import type { JudgmentThinkingLevel } from "./config.js";
 
 /** Any chat model regardless of api. */

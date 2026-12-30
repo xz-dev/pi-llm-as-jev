@@ -45,13 +45,7 @@ export interface BackendTimeouts {
 
 export type JudgmentMode = "auto" | "auto-llm" | "classifier" | "llm";
 export type JudgmentThinkingLevel =
-	| "off"
-	| "minimal"
-	| "low"
-	| "medium"
-	| "high"
-	| "xhigh"
-	| "max";
+	"off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export const DEFAULT_MODE: JudgmentMode = "auto";
 /** Native classifier default generation-progress idle window (ms). */
